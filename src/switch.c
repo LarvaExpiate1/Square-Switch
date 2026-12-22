@@ -18,7 +18,7 @@ typedef struct {
     DISPLAYCONFIG_MODE_INFO table[MAX_MODES];
 } Layout;
 
-static Layout before, proposed, actual;
+static Layout before, proposed, actual, database, previousDatabase;
 static DEVMODEW original;
 static DISPLAYCONFIG_SOURCE_DEVICE_NAME gdi;
 static WCHAR text[1024];
@@ -32,11 +32,12 @@ static Source *source(Layout *cfg,UINT32 i) {
     return &cfg->table[cfg->paths[i].sourceInfo.modeInfoIdx].sourceMode;
 }
 
-static BOOL snapshot(Layout *cfg) {
+static BOOL readLayout(Layout *cfg,UINT32 flags) {
+    DISPLAYCONFIG_TOPOLOGY_ID topology;
     cfg->count=MAX_PATHS;
     cfg->modes=MAX_MODES;
-    if(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,&cfg->count,cfg->paths,
-                          &cfg->modes,cfg->table,NULL)!=ERROR_SUCCESS) return FALSE;
+    if(QueryDisplayConfig(flags,&cfg->count,cfg->paths,
+                          &cfg->modes,cfg->table,flags==QDC_DATABASE_CURRENT?&topology:NULL)!=ERROR_SUCCESS) return FALSE;
     cfg->main=MAX_PATHS;
     for(UINT32 i=0;i<cfg->count;i++) {
         UINT32 idx=cfg->paths[i].sourceInfo.modeInfoIdx;
@@ -65,15 +66,15 @@ static BOOL sameRate(Rate a,Rate b) {
 
 // Match by output, not enumeration order. Windows may move the right edge of
 // the desktop, but no other monitor should change mode or refresh rate.
-static BOOL matches(UINT32 width) {
-    if(!snapshot(&actual) || actual.count!=before.count) return FALSE;
+static BOOL layoutMatches(Layout *layout,UINT32 width) {
+    if(layout->count!=before.count) return FALSE;
     for(UINT32 i=0;i<before.count;i++) {
         Path *old=&before.paths[i];
         UINT32 j=0;
-        while(j<actual.count && !sameTarget(old,&actual.paths[j])) j++;
-        if(j==actual.count || ((i==before.main)!=(j==actual.main))) return FALSE;
-        Path *now=&actual.paths[j];
-        Source *a=source(&before,i), *b=source(&actual,j);
+        while(j<layout->count && !sameTarget(old,&layout->paths[j])) j++;
+        if(j==layout->count || ((i==before.main)!=(j==layout->main))) return FALSE;
+        Path *now=&layout->paths[j];
+        Source *a=source(&before,i), *b=source(layout,j);
         if(b->width!=(i==before.main?width:a->width) || b->height!=a->height ||
            b->pixelFormat!=a->pixelFormat || old->targetInfo.rotation!=now->targetInfo.rotation ||
            !sameRate(old->targetInfo.refreshRate,now->targetInfo.refreshRate)) return FALSE;
@@ -83,7 +84,7 @@ static BOOL matches(UINT32 width) {
 
 static BOOL checkMode(UINT32 width) {
     for(int i=0;i<5;i++) {
-        if(matches(width)) return TRUE;
+        if(readLayout(&actual,QDC_ONLY_ACTIVE_PATHS) && layoutMatches(&actual,width)) return TRUE;
         Sleep(120);
     }
     return FALSE;
@@ -145,16 +146,64 @@ typedef struct {
     UINT32 scaling,signalW,signalH;
 } Profile;
 
-static BOOL keepSquare(BOOL forceAsk) {
-    Profile p={0},saved={0};
-    Path *path=&actual.paths[actual.main];
+typedef struct {
+    Profile screen;
+    BOOL persist;
+} Choice;
+
+// Save only the already tested active configuration. Keep a separate copy
+// of the saved layout because it may differ from the active layout.
+static int saveMode(UINT32 width) {
+    if(!checkMode(width)) {
+        restore();
+        return message(L"Режим экрана изменился. Закрой игру и повтори переключение.");
+    }
+    if(!readLayout(&previousDatabase,QDC_DATABASE_CURRENT) ||
+       previousDatabase.count!=before.count ||
+       !sameTarget(&previousDatabase.paths[previousDatabase.main],&before.paths[before.main]))
+        return message(L"Не удалось проверить сохранённую конфигурацию Windows. Режим изменён только временно.");
+    if(layoutMatches(&previousDatabase,width)) return 0;
+    LONG status=submit(&actual,SDC_APPLY|SDC_SAVE_TO_DATABASE);
+    if(status!=ERROR_SUCCESS) {
+        wsprintfW(text,L"Windows не сохранила %u × 1080 (код %ld). Переключение временное. Проверь параметры экрана.",width,status);
+        return message(text);
+    }
+    if(checkMode(width) && readLayout(&database,QDC_DATABASE_CURRENT) &&
+       layoutMatches(&database,width)) return 0;
+
+    // A driver can accept the request yet select a different refresh rate.
+    BOOL reverted=submit(&previousDatabase,SDC_APPLY|SDC_SAVE_TO_DATABASE)==ERROR_SUCCESS;
+    BOOL activeOK=restore();
+    if(!reverted || !activeOK)
+        return message(L"Не удалось восстановить настройки. Проверь разрешение и частоту в параметрах экрана Windows.");
+    return message(L"Windows не подтвердила режим с прежней частотой. Возвращены исходные настройки.");
+}
+
+static BOOL identify(Path *path,WCHAR *monitor) {
     DISPLAYCONFIG_TARGET_DEVICE_NAME name={0};
     name.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
     name.header.size=sizeof(name);
     name.header.adapterId=path->targetInfo.adapterId;
     name.header.id=path->targetInfo.id;
     BOOL known=DisplayConfigGetDeviceInfo(&name.header)==ERROR_SUCCESS && name.monitorDevicePath[0];
-    if(known) lstrcpynW(p.monitor,name.monitorDevicePath,128);
+    if(known) lstrcpynW(monitor,name.monitorDevicePath,128);
+    return known;
+}
+
+static BOOL loadChoice(Choice *saved) {
+    DWORD bytes=sizeof(*saved);
+    return RegGetValueW(HKEY_CURRENT_USER,PREFS,L"ConfirmedV2",RRF_RT_REG_BINARY,NULL,saved,&bytes)==ERROR_SUCCESS &&
+           bytes==sizeof(*saved) && saved->screen.monitor[0];
+}
+
+static int finishSwitch(UINT32 want,BOOL forceAsk) {
+    Choice saved={0};
+    Profile p={0};
+    Path *path=&actual.paths[actual.main];
+    BOOL known=identify(path,p.monitor);
+    BOOL sameScreen=known && loadChoice(&saved) &&
+                    !memcmp(saved.screen.monitor,p.monitor,sizeof(p.monitor));
+    if(want==1920) return (sameScreen && saved.persist)?saveMode(1920):0;
     p.hz=path->targetInfo.refreshRate;
     p.scaling=path->targetInfo.scaling;
     UINT32 idx=path->targetInfo.modeInfoIdx;
@@ -162,20 +211,21 @@ static BOOL keepSquare(BOOL forceAsk) {
         DISPLAYCONFIG_2DREGION size=actual.table[idx].targetMode.targetVideoSignalInfo.activeSize;
         p.signalW=size.cx; p.signalH=size.cy;
     }
-    DWORD bytes=sizeof(saved);
-    if(known && !forceAsk &&
-       RegGetValueW(HKEY_CURRENT_USER,PREFS,L"Confirmed",RRF_RT_REG_BINARY,NULL,&saved,&bytes)==ERROR_SUCCESS &&
-       bytes==sizeof(saved) && !memcmp(&saved,&p,bytes)) return TRUE;
+    if(sameScreen && !forceAsk && !memcmp(&saved.screen,&p,sizeof(p)))
+        return saved.persist?saveMode(1080):0;
 
     const TASKDIALOG_BUTTON buttons[]={{IDOK,L"Оставить"},{IDCANCEL,L"Вернуть 1920 × 1080"}};
     TASKDIALOGCONFIG dialog={0};
     dialog.cbSize=sizeof(dialog);
     dialog.hInstance=GetModuleHandleW(NULL);
     dialog.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_CALLBACK_TIMER;
+    BOOL persist=sameScreen && saved.persist;
+    if(persist) dialog.dwFlags|=TDF_VERIFICATION_FLAG_CHECKED;
+    if(known) dialog.pszVerificationText=L"Сохранять оба режима в Windows (для CS2)";
     dialog.pszWindowTitle=TITLE;
     dialog.pszMainIcon=MAKEINTRESOURCEW(101);
     dialog.pszMainInstruction=L"Оставить 1080 × 1080?";
-    wsprintfW(text,L"Основной монитор  •  %u Гц\nПовторный запуск вернёт 1920 × 1080.",(UINT)original.dmDisplayFrequency);
+    wsprintfW(text,L"Основной монитор  •  %u Гц\nПовторный запуск вернёт 1920 × 1080.\nПри сохранении режим останется и после перезагрузки.",(UINT)original.dmDisplayFrequency);
     dialog.pszContent=text;
     dialog.pszFooter=L"Автовозврат к 1920 × 1080 через 15 сек.";
     dialog.cButtons=2;
@@ -183,13 +233,18 @@ static BOOL keepSquare(BOOL forceAsk) {
     dialog.nDefaultButton=IDOK;
     dialog.pfCallback=countdown;
     int answer=IDCANCEL;
-    if(FAILED(TaskDialogIndirect(&dialog,&answer,NULL,NULL)) || answer!=IDOK) return FALSE;
-    if(known) RegSetKeyValueW(HKEY_CURRENT_USER,PREFS,L"Confirmed",REG_BINARY,&p,sizeof(p));
-    return TRUE;
+    if(FAILED(TaskDialogIndirect(&dialog,&answer,NULL,&persist)) || answer!=IDOK)
+        return restore()?0:1;
+    if(!known) return message(L"Windows не опознала монитор. Режим изменён только временно.");
+    Choice choice={p,persist};
+    if(RegSetKeyValueW(HKEY_CURRENT_USER,PREFS,L"ConfirmedV2",REG_BINARY,&choice,sizeof(choice))!=ERROR_SUCCESS)
+        return message(L"Не удалось запомнить выбор. Режим изменён только временно.");
+    return persist?saveMode(1080):0;
 }
+
 static int run(void) {
     BOOL forceAsk=(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0;
-    if(!snapshot(&before))
+    if(!readLayout(&before,QDC_ONLY_ACTIVE_PATHS))
         return message(L"Не удалось определить отдельный основной экран. Если экраны дублируются, выбери «Расширить» через Win + P.");
     Source *screen=source(&before,before.main);
     if((screen->width!=1920 && screen->width!=1080) || screen->height!=1080) {
@@ -239,8 +294,7 @@ static int run(void) {
                              L"Выбери 1920 × 1080 в параметрах экрана Windows.",gdiCode,scaleCode);
         return message(text);
     }
-    if(want==1080 && !keepSquare(forceAsk)) return restore()?0:1;
-    return 0;
+    return finishSwitch(want,forceAsk);
 }
 
 int WINAPI WinMain(HINSTANCE instance,HINSTANCE previous,LPSTR args,int show) {
